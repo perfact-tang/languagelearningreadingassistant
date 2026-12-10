@@ -1,0 +1,359 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Collection: users
+// Document ID: {userId} (Firebase Auth UID)
+// Fields:
+//   - uid: string (required, == userId, immutable)
+//   - email: string (required, empty or valid email <= 254 chars)
+//   - displayName: string (required, 1..60 chars)
+//   - isAnonymous: bool (required)
+//   - totalSessions: int (required, 0..100000)
+//   - totalVocabWords: int (required, 0..100000)
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: users/{userId}/sessions
+// Document ID: {sessionId}
+// Fields:
+//   - id: string (required, == sessionId, 1..64 chars, immutable)
+//   - uid: string (required, == userId, immutable)
+//   - language: string (optional for legacy docs, 'en' | 'ja', immutable once set)
+//   - title: string (required, 1..120 chars)
+//   - pageCount: int (required, 1..50, == pages.size())
+//   - pages: list<map> (required, 1..50 items; each map: pageIndex, storagePath, imageUrl, extractedText)
+//   - selectedWordKeys: list<string> (required, 0..500)
+//   - newlyAddedWordKeys: list<string> (required, 0..500)
+//   - reMarkedWordKeys: list<string> (required, 0..500)
+//   - totalWordCount: int (required, 0..100000)
+//   - status: string (required, 'reading' | 'saved')
+//   - createdAt: timestamp (required, == request.time on create, immutable)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// Collection: users/{userId}/vocab_en  (English-only independent vocabulary bank)
+// Collection: users/{userId}/vocab_ja  (Japanese-only independent vocabulary bank)
+// Collection: users/{userId}/vocabulary (Legacy pre-split English vocabulary bank)
+// Document ID: {wordKey}
+// Fields:
+//   - wordKey: string (required, == wordKey, 1..64 chars, immutable)
+//   - uid: string (required, == userId, immutable)
+//   - language: string (required 'en' for vocab_en, 'ja' for vocab_ja; optional on legacy vocabulary)
+//   - word: string (required, 1..64 chars)
+//   - phonetic: string (required, 0..80 chars)
+//   - partOfSpeech: string (required, 0..40 chars)
+//   - chineseMeaning: string (required, 1..400 chars)
+//   - contextSentence: string (required, 0..600 chars)
+//   - contextNote: string (required, 0..300 chars)
+//   - markCount: int (required, 1..10000)
+//   - appearanceCount: int (required, 1..10000, >= markCount)
+//   - markedSessionIds: list<string> (required, 1..200)
+//   - appearedSessionIds: list<string> (required, 1..200)
+//   - firstMarkedAt: timestamp (required, == request.time on create, immutable)
+//   - lastMarkedAt: timestamp (required)
+//   - updatedAt: timestamp (required, == request.time)
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function uidUnchanged(userId) {
+      return request.resource.data.uid == userId &&
+        request.resource.data.uid == request.auth.uid;
+    }
+
+    function uidNotModified() {
+      return request.resource.data.uid == resource.data.uid;
+    }
+
+    function hasRequiredFields(fields) {
+      return request.resource.data.keys().hasAll(fields);
+    }
+
+    function hasOnlyAllowedFields(fields) {
+      return request.resource.data.keys().hasOnly(fields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isStringInRange(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isIntInRange(val, minVal, maxVal) {
+      return val is int && val >= minVal && val <= maxVal;
+    }
+
+    function isValidListSize(val, minSize, maxSize) {
+      return val is list && val.size() >= minSize && val.size() <= maxSize;
+    }
+
+    function isValidEmailOrEmpty(val) {
+      return val is string && (
+        val == '' ||
+        (val.size() <= 254 && val.matches('^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}$'))
+      );
+    }
+
+    function isValidUrlOrEmpty(val) {
+      return val is string && (
+        val == '' ||
+        (val.size() <= 1000 && val.matches('^https://.*'))
+      );
+    }
+
+    function isScopedSessionStoragePath(path, userId) {
+      return path is string &&
+        path.size() <= 300 &&
+        path.matches('^users/' + userId + '/sessions/[a-zA-Z0-9_-]+/page_[0-9]{1,3}\\.jpg$');
+    }
+
+    // ===============================================================
+    // Domain Validators (Called on BOTH create and update)
+    // ===============================================================
+
+    function isValidUserProfile(data, userId) {
+      let allowed = ['uid', 'email', 'displayName', 'isAnonymous', 'totalSessions', 'totalVocabWords', 'createdAt', 'updatedAt'];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        uidUnchanged(userId) &&
+        isValidEmailOrEmpty(data.email) &&
+        isStringInRange(data.displayName, 1, 60) &&
+        data.isAnonymous is bool &&
+        isIntInRange(data.totalSessions, 0, 100000) &&
+        isIntInRange(data.totalVocabWords, 0, 100000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidFirstPage(page, userId) {
+      return page is map &&
+        page.keys().hasOnly(['pageIndex', 'storagePath', 'imageUrl', 'extractedText']) &&
+        page.keys().hasAll(['pageIndex', 'storagePath', 'imageUrl', 'extractedText']) &&
+        isIntInRange(page.pageIndex, 0, 49) &&
+        isScopedSessionStoragePath(page.storagePath, userId) &&
+        isValidUrlOrEmpty(page.imageUrl) &&
+        isStringInRange(page.extractedText, 0, 15000);
+    }
+
+    function isValidReadingSession(data, userId, sessionId) {
+      let allowed = [
+        'id', 'uid', 'language', 'title', 'pageCount', 'pages',
+        'selectedWordKeys', 'newlyAddedWordKeys', 'reMarkedWordKeys',
+        'totalWordCount', 'status', 'createdAt', 'updatedAt'
+      ];
+      let required = [
+        'id', 'uid', 'title', 'pageCount', 'pages',
+        'selectedWordKeys', 'newlyAddedWordKeys', 'reMarkedWordKeys',
+        'totalWordCount', 'status', 'createdAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        uidUnchanged(userId) &&
+        data.id == sessionId &&
+        isStringInRange(data.id, 1, 64) &&
+        (!('language' in data) || data.language in ['en', 'ja']) &&
+        isStringInRange(data.title, 1, 120) &&
+        isIntInRange(data.pageCount, 1, 50) &&
+        isValidListSize(data.pages, 1, 50) &&
+        data.pageCount == data.pages.size() &&
+        isValidFirstPage(data.pages[0], userId) &&
+        isValidListSize(data.selectedWordKeys, 0, 500) &&
+        isValidListSize(data.newlyAddedWordKeys, 0, 500) &&
+        isValidListSize(data.reMarkedWordKeys, 0, 500) &&
+        isIntInRange(data.totalWordCount, 0, 100000) &&
+        data.status in ['reading', 'saved'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isSessionLanguageUnchangedOrBackfilled() {
+      return !('language' in resource.data) ||
+        (('language' in request.resource.data) && request.resource.data.language == resource.data.language);
+    }
+
+    function isValidSessionStatusTransition() {
+      let prev = resource.data.status;
+      let next = request.resource.data.status;
+      return (prev == 'reading' && next in ['reading', 'saved']) ||
+        (prev == 'saved' && next == 'saved');
+    }
+
+    function isValidVocabWord(data, userId, wordKey, expectedLang) {
+      let allowed = [
+        'wordKey', 'uid', 'language', 'word', 'phonetic', 'partOfSpeech',
+        'chineseMeaning', 'contextSentence', 'contextNote',
+        'markCount', 'appearanceCount', 'markedSessionIds', 'appearedSessionIds',
+        'firstMarkedAt', 'lastMarkedAt', 'updatedAt'
+      ];
+      let required = [
+        'wordKey', 'uid', 'language', 'word', 'phonetic', 'partOfSpeech',
+        'chineseMeaning', 'contextSentence', 'contextNote',
+        'markCount', 'appearanceCount', 'markedSessionIds', 'appearedSessionIds',
+        'firstMarkedAt', 'lastMarkedAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(required) &&
+        uidUnchanged(userId) &&
+        data.wordKey == wordKey &&
+        data.language == expectedLang &&
+        isStringInRange(data.wordKey, 1, 64) &&
+        isStringInRange(data.word, 1, 64) &&
+        isStringInRange(data.phonetic, 0, 80) &&
+        isStringInRange(data.partOfSpeech, 0, 40) &&
+        isStringInRange(data.chineseMeaning, 1, 400) &&
+        isStringInRange(data.contextSentence, 0, 600) &&
+        isStringInRange(data.contextNote, 0, 300) &&
+        isIntInRange(data.markCount, 1, 10000) &&
+        isIntInRange(data.appearanceCount, 1, 10000) &&
+        data.appearanceCount >= data.markCount &&
+        isValidListSize(data.markedSessionIds, 1, 200) &&
+        isValidListSize(data.appearedSessionIds, 1, 200) &&
+        data.firstMarkedAt is timestamp &&
+        data.lastMarkedAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    function isValidLegacyVocabWord(data, userId, wordKey) {
+      let allowed = [
+        'wordKey', 'uid', 'word', 'phonetic', 'partOfSpeech',
+        'chineseMeaning', 'contextSentence', 'contextNote',
+        'markCount', 'appearanceCount', 'markedSessionIds', 'appearedSessionIds',
+        'firstMarkedAt', 'lastMarkedAt', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        uidUnchanged(userId) &&
+        data.wordKey == wordKey &&
+        isStringInRange(data.wordKey, 1, 64) &&
+        isStringInRange(data.word, 1, 64) &&
+        isStringInRange(data.phonetic, 0, 80) &&
+        isStringInRange(data.partOfSpeech, 0, 40) &&
+        isStringInRange(data.chineseMeaning, 1, 400) &&
+        isStringInRange(data.contextSentence, 0, 600) &&
+        isStringInRange(data.contextNote, 0, 300) &&
+        isIntInRange(data.markCount, 1, 10000) &&
+        isIntInRange(data.appearanceCount, 1, 10000) &&
+        data.appearanceCount >= data.markCount &&
+        isValidListSize(data.markedSessionIds, 1, 200) &&
+        isValidListSize(data.appearedSessionIds, 1, 200) &&
+        data.firstMarkedAt is timestamp &&
+        data.lastMarkedAt is timestamp &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
+    // ===============================================================
+    // Default Deny
+    // ===============================================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // User Profiles (Private, Owner-Only — Contains PII email)
+    // ===============================================================
+
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create: if isOwner(userId) &&
+        isValidUserProfile(request.resource.data, userId) &&
+        request.resource.data.createdAt == request.time;
+      allow update: if isOwner(userId) &&
+        uidNotModified() &&
+        areImmutableFieldsUnchanged(['uid', 'createdAt']) &&
+        isValidUserProfile(request.resource.data, userId);
+      allow delete: if false;
+
+      // ===============================================================
+      // Reading Sessions Subcollection (Tagged with 'en' or 'ja')
+      // ===============================================================
+      match /sessions/{sessionId} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          request.resource.data.status == 'reading' &&
+          request.resource.data.createdAt == request.time &&
+          isValidReadingSession(request.resource.data, userId, sessionId);
+        allow update: if isOwner(userId) &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['id', 'uid', 'createdAt', 'pages', 'pageCount']) &&
+          isSessionLanguageUnchangedOrBackfilled() &&
+          isValidSessionStatusTransition() &&
+          isValidReadingSession(request.resource.data, userId, sessionId);
+        allow delete: if isOwner(userId);
+      }
+
+      // ===============================================================
+      // Independent English Vocabulary Subcollection
+      // ===============================================================
+      match /vocab_en/{wordKey} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          request.resource.data.firstMarkedAt == request.time &&
+          isValidVocabWord(request.resource.data, userId, wordKey, 'en');
+        allow update: if isOwner(userId) &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['wordKey', 'uid', 'language', 'firstMarkedAt']) &&
+          request.resource.data.markCount >= resource.data.markCount &&
+          request.resource.data.appearanceCount >= resource.data.appearanceCount &&
+          isValidVocabWord(request.resource.data, userId, wordKey, 'en');
+        allow delete: if isOwner(userId);
+      }
+
+      // ===============================================================
+      // Independent Japanese Vocabulary Subcollection
+      // ===============================================================
+      match /vocab_ja/{wordKey} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          request.resource.data.firstMarkedAt == request.time &&
+          isValidVocabWord(request.resource.data, userId, wordKey, 'ja');
+        allow update: if isOwner(userId) &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['wordKey', 'uid', 'language', 'firstMarkedAt']) &&
+          request.resource.data.markCount >= resource.data.markCount &&
+          request.resource.data.appearanceCount >= resource.data.appearanceCount &&
+          isValidVocabWord(request.resource.data, userId, wordKey, 'ja');
+        allow delete: if isOwner(userId);
+      }
+
+      // ===============================================================
+      // Legacy Vocabulary Subcollection (Backward Compatibility)
+      // ===============================================================
+      match /vocabulary/{wordKey} {
+        allow read: if isOwner(userId);
+        allow create: if isOwner(userId) &&
+          request.resource.data.firstMarkedAt == request.time &&
+          isValidLegacyVocabWord(request.resource.data, userId, wordKey);
+        allow update: if isOwner(userId) &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['wordKey', 'uid', 'firstMarkedAt']) &&
+          request.resource.data.markCount >= resource.data.markCount &&
+          request.resource.data.appearanceCount >= resource.data.appearanceCount &&
+          isValidLegacyVocabWord(request.resource.data, userId, wordKey);
+        allow delete: if isOwner(userId);
+      }
+    }
+  }
+}
