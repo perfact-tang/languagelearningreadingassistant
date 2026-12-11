@@ -144,3 +144,46 @@ enum class SpeechAccent(val label: String) {
     US("美式"),
     UK("英式")
 }
+
+data class GeminiTokenUsage(
+    val promptTokens: Int = 0,
+    val candidatesTokens: Int = 0,
+    val totalTokens: Int = 0
+)
+
+enum class GeminiCallType {
+    OCR,
+    LOOKUP
+}
+
+data class GeminiUserConfig(
+    val uid: String = "",
+    val encryptedApiKey: String = "",
+    val keyFingerprint: String = "",
+    val modelName: String = DEFAULT_MODEL,
+    val totalRequests: Int = 0,
+    val ocrRequests: Int = 0,
+    val lookupRequests: Int = 0,
+    val promptTokens: Long = 0L,
+    val candidatesTokens: Long = 0L,
+    val totalTokens: Long = 0L,
+    val todayDate: String = "",
+    val todayRequests: Int = 0,
+    val todayTotalTokens: Long = 0L,
+    val lastCallTokens: Int = 0,
+    val lastUsedAt: Long = 0L,
+    val keyUpdatedAt: Long = 0L,
+    val updatedAt: Long = 0L
+) {
+    val hasApiKey: Boolean
+        get() = encryptedApiKey.isNotBlank()
+
+    companion object {
+        const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+        val PRESET_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-2.5-flash-lite",
+            "gemini-2.5-flash"
+        )
+    }
+}

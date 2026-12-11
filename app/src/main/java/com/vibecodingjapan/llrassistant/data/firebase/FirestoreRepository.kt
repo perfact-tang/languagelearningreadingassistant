@@ -6,6 +6,9 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.firestore
+import com.vibecodingjapan.llrassistant.data.model.GeminiCallType
+import com.vibecodingjapan.llrassistant.data.model.GeminiTokenUsage
+import com.vibecodingjapan.llrassistant.data.model.GeminiUserConfig
 import com.vibecodingjapan.llrassistant.data.model.ReadingSession
 import com.vibecodingjapan.llrassistant.data.model.SessionPage
 import com.vibecodingjapan.llrassistant.data.model.StudyLanguage
@@ -17,6 +20,9 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class SaveSessionOutcome(
     val updatedSession: ReadingSession,
@@ -81,6 +87,253 @@ class FirestoreRepository(
                 trySend(list)
             }
         awaitClose { registration.remove() }
+    }
+
+    fun observeGeminiConfig(uid: String): Flow<GeminiUserConfig> = callbackFlow {
+        val registration = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+            .addSnapshotListener { snapshot, error ->
+                if (error != null) return@addSnapshotListener
+                if (snapshot == null || !snapshot.exists()) {
+                    trySend(GeminiUserConfig(uid = uid))
+                    return@addSnapshotListener
+                }
+                trySend(parseGeminiConfig(uid, snapshot.data))
+            }
+        awaitClose { registration.remove() }
+    }
+
+    suspend fun saveEncryptedGeminiKey(
+        uid: String,
+        encryptedApiKey: String,
+        keyFingerprint: String,
+        modelName: String
+    ) {
+        val ref = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+        val nowMs = System.currentTimeMillis()
+        val cleanModel = modelName.trim().ifEmpty { GeminiUserConfig.DEFAULT_MODEL }.take(80)
+
+        db.runTransaction { tx ->
+            val snap = tx.get(ref)
+            if (!snap.exists()) {
+                val payload = defaultGeminiSettingsMap(
+                    uid = uid,
+                    encryptedApiKey = encryptedApiKey.take(2048),
+                    keyFingerprint = keyFingerprint.take(40),
+                    modelName = cleanModel,
+                    keyUpdatedAtMs = nowMs
+                )
+                tx.set(ref, payload)
+            } else {
+                tx.update(
+                    ref,
+                    mapOf(
+                        "encryptedApiKey" to encryptedApiKey.take(2048),
+                        "keyFingerprint" to keyFingerprint.take(40),
+                        "modelName" to cleanModel,
+                        "keyUpdatedAtMs" to nowMs,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+        }.await()
+    }
+
+    suspend fun clearGeminiApiKey(uid: String) {
+        val ref = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+        val snap = ref.get().await()
+        if (!snap.exists()) return
+        ref.update(
+            mapOf(
+                "encryptedApiKey" to "",
+                "keyFingerprint" to "",
+                "keyUpdatedAtMs" to System.currentTimeMillis(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+    }
+
+    suspend fun updateGeminiModel(uid: String, modelName: String) {
+        val ref = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+        val cleanModel = modelName.trim().ifEmpty { GeminiUserConfig.DEFAULT_MODEL }.take(80)
+        db.runTransaction { tx ->
+            val snap = tx.get(ref)
+            if (!snap.exists()) {
+                tx.set(
+                    ref,
+                    defaultGeminiSettingsMap(
+                        uid = uid,
+                        encryptedApiKey = "",
+                        keyFingerprint = "",
+                        modelName = cleanModel,
+                        keyUpdatedAtMs = 0L
+                    )
+                )
+            } else {
+                tx.update(
+                    ref,
+                    mapOf(
+                        "modelName" to cleanModel,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+        }.await()
+    }
+
+    suspend fun recordGeminiUsage(
+        uid: String,
+        callType: GeminiCallType,
+        usage: GeminiTokenUsage
+    ) {
+        val ref = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+        val today = todayDateKey()
+        val nowMs = System.currentTimeMillis()
+        val addPrompt = usage.promptTokens.coerceAtLeast(0).toLong()
+        val addCand = usage.candidatesTokens.coerceAtLeast(0).toLong()
+        val addTotal = usage.totalTokens.coerceAtLeast((addPrompt + addCand).toInt()).toLong()
+
+        db.runTransaction { tx ->
+            val snap = tx.get(ref)
+            val current = if (snap.exists()) parseGeminiConfig(uid, snap.data) else GeminiUserConfig(uid = uid)
+            val sameDay = current.todayDate == today
+            val nextTodayRequests = (if (sameDay) current.todayRequests else 0) + 1
+            val nextTodayTokens = (if (sameDay) current.todayTotalTokens else 0L) + addTotal
+
+            val nextTotalRequests = current.totalRequests + 1
+            val nextOcrRequests = current.ocrRequests + if (callType == GeminiCallType.OCR) 1 else 0
+            val nextLookupRequests = current.lookupRequests + if (callType == GeminiCallType.LOOKUP) 1 else 0
+            val nextPromptTokens = current.promptTokens + addPrompt
+            val nextCandTokens = current.candidatesTokens + addCand
+            val nextTotalTokens = current.totalTokens + addTotal
+
+            if (!snap.exists()) {
+                val payload = defaultGeminiSettingsMap(
+                    uid = uid,
+                    encryptedApiKey = "",
+                    keyFingerprint = "",
+                    modelName = GeminiUserConfig.DEFAULT_MODEL,
+                    keyUpdatedAtMs = 0L
+                ).apply {
+                    put("totalRequests", nextTotalRequests)
+                    put("ocrRequests", nextOcrRequests)
+                    put("lookupRequests", nextLookupRequests)
+                    put("promptTokens", nextPromptTokens)
+                    put("candidatesTokens", nextCandTokens)
+                    put("totalTokens", nextTotalTokens)
+                    put("todayDate", today)
+                    put("todayRequests", nextTodayRequests)
+                    put("todayTotalTokens", nextTodayTokens)
+                    put("lastCallTokens", addTotal.toInt())
+                    put("lastUsedAtMs", nowMs)
+                }
+                tx.set(ref, payload)
+            } else {
+                tx.update(
+                    ref,
+                    mapOf(
+                        "totalRequests" to nextTotalRequests,
+                        "ocrRequests" to nextOcrRequests,
+                        "lookupRequests" to nextLookupRequests,
+                        "promptTokens" to nextPromptTokens,
+                        "candidatesTokens" to nextCandTokens,
+                        "totalTokens" to nextTotalTokens,
+                        "todayDate" to today,
+                        "todayRequests" to nextTodayRequests,
+                        "todayTotalTokens" to nextTodayTokens,
+                        "lastCallTokens" to addTotal.toInt(),
+                        "lastUsedAtMs" to nowMs,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+        }.await()
+    }
+
+    suspend fun resetGeminiUsageStats(uid: String) {
+        val ref = db.collection("users").document(uid)
+            .collection("settings").document(GEMINI_SETTINGS_DOC)
+        val snap = ref.get().await()
+        if (!snap.exists()) return
+        ref.update(
+            mapOf(
+                "totalRequests" to 0,
+                "ocrRequests" to 0,
+                "lookupRequests" to 0,
+                "promptTokens" to 0L,
+                "candidatesTokens" to 0L,
+                "totalTokens" to 0L,
+                "todayDate" to todayDateKey(),
+                "todayRequests" to 0,
+                "todayTotalTokens" to 0L,
+                "lastCallTokens" to 0,
+                "lastUsedAtMs" to 0L,
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+        ).await()
+    }
+
+    private fun defaultGeminiSettingsMap(
+        uid: String,
+        encryptedApiKey: String,
+        keyFingerprint: String,
+        modelName: String,
+        keyUpdatedAtMs: Long
+    ): HashMap<String, Any> = hashMapOf(
+        "uid" to uid,
+        "encryptedApiKey" to encryptedApiKey,
+        "keyFingerprint" to keyFingerprint,
+        "modelName" to modelName,
+        "totalRequests" to 0,
+        "ocrRequests" to 0,
+        "lookupRequests" to 0,
+        "promptTokens" to 0L,
+        "candidatesTokens" to 0L,
+        "totalTokens" to 0L,
+        "todayDate" to todayDateKey(),
+        "todayRequests" to 0,
+        "todayTotalTokens" to 0L,
+        "lastCallTokens" to 0,
+        "lastUsedAtMs" to 0L,
+        "keyUpdatedAtMs" to keyUpdatedAtMs,
+        "updatedAt" to FieldValue.serverTimestamp()
+    )
+
+    private fun parseGeminiConfig(uid: String, data: Map<String, Any>?): GeminiUserConfig {
+        if (data == null) return GeminiUserConfig(uid = uid)
+        val savedDate = data["todayDate"] as? String ?: ""
+        val isToday = savedDate == todayDateKey()
+        return GeminiUserConfig(
+            uid = data["uid"] as? String ?: uid,
+            encryptedApiKey = data["encryptedApiKey"] as? String ?: "",
+            keyFingerprint = data["keyFingerprint"] as? String ?: "",
+            modelName = (data["modelName"] as? String)?.ifBlank { GeminiUserConfig.DEFAULT_MODEL }
+                ?: GeminiUserConfig.DEFAULT_MODEL,
+            totalRequests = (data["totalRequests"] as? Number)?.toInt() ?: 0,
+            ocrRequests = (data["ocrRequests"] as? Number)?.toInt() ?: 0,
+            lookupRequests = (data["lookupRequests"] as? Number)?.toInt() ?: 0,
+            promptTokens = (data["promptTokens"] as? Number)?.toLong() ?: 0L,
+            candidatesTokens = (data["candidatesTokens"] as? Number)?.toLong() ?: 0L,
+            totalTokens = (data["totalTokens"] as? Number)?.toLong() ?: 0L,
+            todayDate = savedDate,
+            todayRequests = if (isToday) (data["todayRequests"] as? Number)?.toInt() ?: 0 else 0,
+            todayTotalTokens = if (isToday) (data["todayTotalTokens"] as? Number)?.toLong() ?: 0L else 0L,
+            lastCallTokens = (data["lastCallTokens"] as? Number)?.toInt() ?: 0,
+            lastUsedAt = (data["lastUsedAtMs"] as? Number)?.toLong() ?: 0L,
+            keyUpdatedAt = (data["keyUpdatedAtMs"] as? Number)?.toLong() ?: 0L,
+            updatedAt = (data["updatedAt"] as? Timestamp)?.toDate()?.time ?: 0L
+        )
+    }
+
+    private fun todayDateKey(): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+    companion object {
+        private const val GEMINI_SETTINGS_DOC = "gemini"
     }
 
     suspend fun createReadingSession(

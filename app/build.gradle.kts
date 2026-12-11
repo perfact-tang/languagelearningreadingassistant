@@ -69,12 +69,11 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
     implementation(libs.androidx.navigation.compose)
 
-    // Firebase Suite (Auth, Firestore, Storage, AI Logic)
+    // Firebase Suite (Auth, Firestore, Storage)
     implementation(platform(libs.firebase.bom))
     implementation(libs.firebase.auth)
     implementation(libs.firebase.firestore)
     implementation(libs.firebase.storage)
-    implementation(libs.firebase.ai)
 
     // CameraX
     implementation(libs.androidx.camera.core)
@@ -82,8 +81,9 @@ dependencies {
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)
 
-    // Media, Images, Coroutines, Serialization
+    // Media, Images, HTTP, Coroutines, Serialization
     implementation(libs.coil.compose)
+    implementation(libs.okhttp)
     implementation(libs.androidx.exifinterface)
     implementation(libs.kotlinx.coroutines.android)
     implementation(libs.kotlinx.coroutines.play.services)

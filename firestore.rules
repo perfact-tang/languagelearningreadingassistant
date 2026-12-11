@@ -263,6 +263,36 @@ service cloud.firestore {
         data.updatedAt == request.time;
     }
 
+    function isValidGeminiSettings(data, userId) {
+      let allowed = [
+        'uid', 'encryptedApiKey', 'keyFingerprint', 'modelName',
+        'totalRequests', 'ocrRequests', 'lookupRequests',
+        'promptTokens', 'candidatesTokens', 'totalTokens',
+        'todayDate', 'todayRequests', 'todayTotalTokens',
+        'lastCallTokens', 'lastUsedAtMs', 'keyUpdatedAtMs', 'updatedAt'
+      ];
+      return hasOnlyAllowedFields(allowed) &&
+        hasRequiredFields(allowed) &&
+        uidUnchanged(userId) &&
+        isStringInRange(data.encryptedApiKey, 0, 2048) &&
+        isStringInRange(data.keyFingerprint, 0, 40) &&
+        isStringInRange(data.modelName, 1, 80) &&
+        isIntInRange(data.totalRequests, 0, 10000000) &&
+        isIntInRange(data.ocrRequests, 0, 10000000) &&
+        isIntInRange(data.lookupRequests, 0, 10000000) &&
+        isIntInRange(data.promptTokens, 0, 100000000000) &&
+        isIntInRange(data.candidatesTokens, 0, 100000000000) &&
+        isIntInRange(data.totalTokens, 0, 100000000000) &&
+        isStringInRange(data.todayDate, 0, 16) &&
+        isIntInRange(data.todayRequests, 0, 1000000) &&
+        isIntInRange(data.todayTotalTokens, 0, 10000000000) &&
+        isIntInRange(data.lastCallTokens, 0, 10000000) &&
+        isIntInRange(data.lastUsedAtMs, 0, 9999999999999) &&
+        isIntInRange(data.keyUpdatedAtMs, 0, 9999999999999) &&
+        data.updatedAt is timestamp &&
+        data.updatedAt == request.time;
+    }
+
     // ===============================================================
     // Default Deny
     // ===============================================================
@@ -336,6 +366,22 @@ service cloud.firestore {
           request.resource.data.appearanceCount >= resource.data.appearanceCount &&
           isValidVocabWord(request.resource.data, userId, wordKey, 'ja');
         allow delete: if isOwner(userId);
+      }
+
+      // ===============================================================
+      // Private User Settings (Encrypted Gemini API Key & Usage Stats)
+      // ===============================================================
+      match /settings/{settingId} {
+        allow read: if isOwner(userId) && settingId == 'gemini';
+        allow create: if isOwner(userId) &&
+          settingId == 'gemini' &&
+          isValidGeminiSettings(request.resource.data, userId);
+        allow update: if isOwner(userId) &&
+          settingId == 'gemini' &&
+          uidNotModified() &&
+          areImmutableFieldsUnchanged(['uid']) &&
+          isValidGeminiSettings(request.resource.data, userId);
+        allow delete: if isOwner(userId) && settingId == 'gemini';
       }
 
       // ===============================================================

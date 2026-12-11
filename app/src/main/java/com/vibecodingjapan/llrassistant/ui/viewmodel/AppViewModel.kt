@@ -12,6 +12,9 @@ import com.vibecodingjapan.llrassistant.data.firebase.AuthRepository
 import com.vibecodingjapan.llrassistant.data.firebase.FirestoreRepository
 import com.vibecodingjapan.llrassistant.data.firebase.StorageRepository
 import com.vibecodingjapan.llrassistant.data.model.CapturedPage
+import com.vibecodingjapan.llrassistant.data.model.GeminiCallType
+import com.vibecodingjapan.llrassistant.data.model.GeminiTokenUsage
+import com.vibecodingjapan.llrassistant.data.model.GeminiUserConfig
 import com.vibecodingjapan.llrassistant.data.model.ReadingSession
 import com.vibecodingjapan.llrassistant.data.model.SessionPage
 import com.vibecodingjapan.llrassistant.data.model.SortDirection
@@ -24,7 +27,9 @@ import com.vibecodingjapan.llrassistant.data.model.VocabWord
 import com.vibecodingjapan.llrassistant.data.model.WordDefinition
 import com.vibecodingjapan.llrassistant.data.model.WordToken
 import com.vibecodingjapan.llrassistant.data.model.WordVisualState
+import com.vibecodingjapan.llrassistant.data.security.ApiKeyCipher
 import com.vibecodingjapan.llrassistant.data.util.TextTokenizer
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -32,6 +37,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -77,6 +83,13 @@ data class AppUiState(
     val authBusy: Boolean = false,
     val authError: String? = null,
     val authNotice: String? = null,
+    val geminiConfigLoaded: Boolean = false,
+    val geminiConfig: GeminiUserConfig = GeminiUserConfig(),
+    val hasDecryptedGeminiKey: Boolean = false,
+    val geminiKeyBusy: Boolean = false,
+    val geminiKeyError: String? = null,
+    val geminiKeyNotice: String? = null,
+    val availableGeminiModels: List<String> = GeminiUserConfig.PRESET_MODELS,
     val selectedLanguage: StudyLanguage = StudyLanguage.ENGLISH,
     val draftLanguage: StudyLanguage = StudyLanguage.ENGLISH,
     val sessions: List<ReadingSession> = emptyList(),
@@ -118,6 +131,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     val speakingWord: StateFlow<String?> = wordSpeaker.speakingWord
 
+    // Plaintext Gemini API key kept strictly in volatile RAM, decrypted from Firestore ciphertext
+    @Volatile
+    private var decryptedGeminiApiKey: String? = null
+
     private var userDataJobs: List<Job> = emptyList()
 
     init {
@@ -128,12 +145,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             authRepository.observeAuthUser().collectLatest { user ->
                 cancelUserObservers()
+                if (user == null) {
+                    decryptedGeminiApiKey = null
+                }
                 _uiState.update {
                     it.copy(
                         authInitialized = true,
                         currentUser = user,
                         authError = null,
                         authNotice = null,
+                        geminiConfigLoaded = if (user == null) false else it.geminiConfigLoaded,
+                        geminiConfig = if (user == null) GeminiUserConfig() else it.geminiConfig,
+                        hasDecryptedGeminiKey = if (user == null) false else it.hasDecryptedGeminiKey,
+                        geminiKeyError = null,
+                        geminiKeyNotice = null,
                         sessions = if (user == null) emptyList() else it.sessions,
                         englishVocabulary = if (user == null) emptyList() else it.englishVocabulary,
                         japaneseVocabulary = if (user == null) emptyList() else it.japaneseVocabulary,
@@ -152,6 +177,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val profileJob = viewModelScope.launch {
             firestoreRepository.observeUserProfile(uid).collectLatest { profile ->
                 _uiState.update { it.copy(userProfile = profile) }
+            }
+        }
+        val geminiConfigJob = viewModelScope.launch {
+            firestoreRepository.observeGeminiConfig(uid).collectLatest { config ->
+                val decrypted = if (config.encryptedApiKey.isNotBlank()) {
+                    withContext(Dispatchers.Default) {
+                        ApiKeyCipher.decrypt(config.encryptedApiKey, uid)
+                    }
+                } else {
+                    null
+                }
+                decryptedGeminiApiKey = decrypted
+                _uiState.update {
+                    it.copy(
+                        geminiConfigLoaded = true,
+                        geminiConfig = config,
+                        hasDecryptedGeminiKey = !decrypted.isNullOrBlank()
+                    )
+                }
             }
         }
         val sessionsJob = viewModelScope.launch {
@@ -185,7 +229,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        userDataJobs = listOf(profileJob, sessionsJob, enVocabJob, jaVocabJob)
+        userDataJobs = listOf(profileJob, geminiConfigJob, sessionsJob, enVocabJob, jaVocabJob)
     }
 
     private fun VocabWord.toWordDefinition(): Pair<String, WordDefinition> =
@@ -202,6 +246,150 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         userDataJobs.forEach { it.cancel() }
         userDataJobs = emptyList()
     }
+
+    // region Gemini API Key & Usage Management
+
+    fun saveAndVerifyGeminiApiKey(plainKey: String, preferredModel: String = _uiState.value.geminiConfig.modelName) {
+        val user = _uiState.value.currentUser ?: return
+        val cleanKey = plainKey.trim()
+        if (cleanKey.isEmpty()) {
+            _uiState.update { it.copy(geminiKeyError = "请输入您的 Gemini API Key", geminiKeyNotice = null) }
+            return
+        }
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(geminiKeyBusy = true, geminiKeyError = null, geminiKeyNotice = null) }
+            runCatching {
+                // 1. Validate key directly against Google Gemini API (0 tokens)
+                val models = aiRepository.verifyApiKey(cleanKey)
+                val preferred = preferredModel.trim().ifEmpty { GeminiUserConfig.DEFAULT_MODEL }
+                val resolvedModel = when {
+                    models.isEmpty() -> preferred
+                    preferred in models -> preferred
+                    GeminiUserConfig.DEFAULT_MODEL in models -> GeminiUserConfig.DEFAULT_MODEL
+                    else -> models.firstOrNull { it.contains("flash", ignoreCase = true) } ?: models.first()
+                }
+
+                // 2. Encrypt with AES-256-GCM before persisting to Firestore
+                val encrypted = withContext(Dispatchers.Default) {
+                    ApiKeyCipher.encrypt(cleanKey, user.uid)
+                }
+                val fingerprint = ApiKeyCipher.maskApiKey(cleanKey)
+
+                firestoreRepository.saveEncryptedGeminiKey(
+                    uid = user.uid,
+                    encryptedApiKey = encrypted,
+                    keyFingerprint = fingerprint,
+                    modelName = resolvedModel
+                )
+
+                decryptedGeminiApiKey = cleanKey
+                val mergedModels = (GeminiUserConfig.PRESET_MODELS + models).distinct()
+                mergedModels to resolvedModel
+            }.onSuccess { (models, resolvedModel) ->
+                _uiState.update {
+                    it.copy(
+                        geminiKeyBusy = false,
+                        hasDecryptedGeminiKey = true,
+                        availableGeminiModels = models,
+                        geminiKeyError = null,
+                        geminiKeyNotice = "API Key 验证通过，已采用 AES-256-GCM 加密保存（模型：$resolvedModel）"
+                    )
+                }
+                showSnackbar("Gemini API Key 已加密保存")
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        geminiKeyBusy = false,
+                        geminiKeyError = err.localizedMessage ?: "API Key 验证或保存失败，请重试",
+                        geminiKeyNotice = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectGeminiModel(modelName: String) {
+        val user = _uiState.value.currentUser ?: return
+        val clean = modelName.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch {
+            runCatching {
+                firestoreRepository.updateGeminiModel(user.uid, clean)
+            }.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        geminiKeyNotice = "已切换为模型：$clean",
+                        geminiKeyError = null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(geminiKeyError = "切换模型失败：${err.localizedMessage ?: "请稍后重试"}")
+                }
+            }
+        }
+    }
+
+    fun clearGeminiApiKey() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(geminiKeyBusy = true, geminiKeyError = null, geminiKeyNotice = null) }
+            runCatching {
+                firestoreRepository.clearGeminiApiKey(user.uid)
+            }.onSuccess {
+                decryptedGeminiApiKey = null
+                _uiState.update {
+                    it.copy(
+                        geminiKeyBusy = false,
+                        hasDecryptedGeminiKey = false,
+                        geminiKeyNotice = "已清除云端保存的 Gemini API Key"
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(
+                        geminiKeyBusy = false,
+                        geminiKeyError = "清除失败：${err.localizedMessage ?: "请重试"}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun resetGeminiUsageStats() {
+        val user = _uiState.value.currentUser ?: return
+        viewModelScope.launch {
+            runCatching {
+                firestoreRepository.resetGeminiUsageStats(user.uid)
+            }.onSuccess {
+                _uiState.update {
+                    it.copy(
+                        geminiKeyNotice = "已重置 Gemini 用量统计计数",
+                        geminiKeyError = null
+                    )
+                }
+            }.onFailure { err ->
+                _uiState.update {
+                    it.copy(geminiKeyError = "重置统计失败：${err.localizedMessage ?: "请重试"}")
+                }
+            }
+        }
+    }
+
+    fun clearGeminiKeyFeedback() {
+        _uiState.update { it.copy(geminiKeyError = null, geminiKeyNotice = null) }
+    }
+
+    private fun trackGeminiUsageAsync(uid: String, callType: GeminiCallType, usage: GeminiTokenUsage) {
+        viewModelScope.launch {
+            runCatching {
+                firestoreRepository.recordGeminiUsage(uid, callType, usage)
+            }
+        }
+    }
+
+    // endregion
 
     // region Language Selection
 
@@ -279,12 +467,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun signOut() {
         wordSpeaker.stop()
+        decryptedGeminiApiKey = null
         authRepository.signOut()
         _uiState.update {
             it.copy(
                 capturedPages = emptyList(),
                 reading = ReadingUiState(),
-                lastSavedSessionId = null
+                lastSavedSessionId = null,
+                geminiConfigLoaded = false,
+                geminiConfig = GeminiUserConfig(),
+                hasDecryptedGeminiKey = false
             )
         }
     }
@@ -400,6 +592,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             showSnackbar("请先登录后再开始识别")
             return
         }
+        val apiKey = decryptedGeminiApiKey
+        if (apiKey.isNullOrBlank()) {
+            _uiState.update {
+                it.copy(
+                    processing = ProcessingState(
+                        isProcessing = false,
+                        errorMessage = "尚未配置 Gemini API Key，请返回首页点击右上角「账号与朗读设置」输入您的 API Key 后再识别。"
+                    )
+                )
+            }
+            return
+        }
+
         val draftPages = _uiState.value.capturedPages
         if (draftPages.isEmpty()) {
             showSnackbar("请至少拍摄或添加一张书页图片")
@@ -407,6 +612,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val targetLanguage = _uiState.value.draftLanguage
+        val modelName = _uiState.value.geminiConfig.modelName
         val sessionId = "ses_${targetLanguage.code}_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
         val title = _uiState.value.draftTitle.trim().ifEmpty { defaultSessionTitle(targetLanguage) }
         val totalSteps = draftPages.size * 2 + 1
@@ -450,19 +656,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update {
                         it.copy(
                             processing = it.processing.copy(
-                                statusMessage = "Gemini AI 正在识别第 $pageNo/${draftPages.size} 页${targetLanguage.displayName}内容…",
+                                statusMessage = "Gemini 正在识别第 $pageNo/${draftPages.size} 页${targetLanguage.displayName}内容…",
                                 completedSteps = completed
                             )
                         )
                     }
 
-                    val extractedText = try {
-                        aiRepository.extractTextFromPage(uploaded.bitmap, pageNo, targetLanguage)
+                    val aiResult = try {
+                        aiRepository.extractTextFromPage(
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            bitmap = uploaded.bitmap,
+                            pageNumber = pageNo,
+                            language = targetLanguage
+                        )
                     } finally {
                         if (!uploaded.bitmap.isRecycled) {
                             uploaded.bitmap.recycle()
                         }
                     }
+                    trackGeminiUsageAsync(user.uid, GeminiCallType.OCR, aiResult.usage)
                     completed++
 
                     sessionPages.add(
@@ -470,7 +683,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                             pageIndex = idx,
                             storagePath = uploaded.storagePath,
                             imageUrl = uploaded.imageUrl,
-                            extractedText = extractedText
+                            extractedText = aiResult.data
                         )
                     )
                 }
@@ -518,7 +731,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
                 onReady(createdSession.id)
             } catch (e: Exception) {
-                val msg = "识别流程失败：${e.localizedMessage ?: "请检查网络和 Firebase AI Logic 配置后重试"}"
+                val msg = "识别流程失败：${e.localizedMessage ?: "请检查网络与 Gemini API Key 后重试"}"
                 _uiState.update {
                     it.copy(
                         processing = ProcessingState(
@@ -545,7 +758,6 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             .sortedBy { it.pageIndex }
             .map { page -> TextTokenizer.tokenizePageText(page.pageIndex, page.extractedText, lang) }
 
-        // Strictly use ONLY this language's independent vocabulary bank!
         val vocabList = _uiState.value.vocabularyFor(lang)
         val previouslyMarkedKeys = vocabList
             .filter { vw -> vw.markedSessionIds.any { it != session.id } || (vw.markedSessionIds.isEmpty() && vw.markCount > 0) }
@@ -643,15 +855,41 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         sentenceContext: String,
         language: StudyLanguage
     ) {
+        val uid = _uiState.value.currentUser?.uid
+        val apiKey = decryptedGeminiApiKey
+        val modelName = _uiState.value.geminiConfig.modelName
+
+        if (apiKey.isNullOrBlank()) {
+            _uiState.update { state ->
+                val currentCard = state.reading.activeWordCard
+                val updatedCard = if (currentCard?.wordKey == wordKey) {
+                    currentCard.copy(
+                        isLoading = false,
+                        errorMessage = "未配置 Gemini API Key，请在右上角「账号与朗读设置」中配置后再查询释义"
+                    )
+                } else {
+                    currentCard
+                }
+                state.copy(reading = state.reading.copy(activeWordCard = updatedCard))
+            }
+            return
+        }
+
         viewModelScope.launch {
             runCatching {
                 aiRepository.lookupWord(
+                    apiKey = apiKey,
+                    modelName = modelName,
                     displayWord = displayWord,
                     wordKey = wordKey,
                     sentenceContext = sentenceContext,
                     language = language
                 )
-            }.onSuccess { definition ->
+            }.onSuccess { result ->
+                if (uid != null) {
+                    trackGeminiUsageAsync(uid, GeminiCallType.LOOKUP, result.usage)
+                }
+                val definition = result.data
                 _uiState.update { state ->
                     val currentCard = state.reading.activeWordCard
                     val updatedCard = if (currentCard?.wordKey == wordKey && currentCard.language == language) {
@@ -726,6 +964,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val session = reading.session ?: return
         val lang = session.language
         val selectedList = reading.selectedWordKeys.toList()
+        val apiKey = decryptedGeminiApiKey
+        val modelName = _uiState.value.geminiConfig.modelName
 
         viewModelScope.launch {
             _uiState.update {
@@ -744,11 +984,19 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                         )
                     }
 
-                if (missingEntries.isNotEmpty()) {
+                if (missingEntries.isNotEmpty() && !apiKey.isNullOrBlank()) {
                     val fetched = runCatching {
-                        aiRepository.lookupWordsBatch(missingEntries, lang)
-                    }.getOrDefault(emptyMap())
-                    currentDefs.putAll(fetched)
+                        aiRepository.lookupWordsBatch(
+                            apiKey = apiKey,
+                            modelName = modelName,
+                            entries = missingEntries,
+                            language = lang
+                        )
+                    }.getOrNull()
+                    if (fetched != null) {
+                        currentDefs.putAll(fetched.data)
+                        trackGeminiUsageAsync(user.uid, GeminiCallType.LOOKUP, fetched.usage)
+                    }
                 }
 
                 val existingVocabMap = _uiState.value.vocabularyFor(lang).associateBy { it.wordKey }
@@ -808,26 +1056,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateVocabSortField(field: VocabSortField) {
-        _uiState.update { state ->
-            if (state.vocabSortField == field) {
-                val toggled = if (state.vocabSortDirection == SortDirection.DESC) {
-                    SortDirection.ASC
-                } else {
-                    SortDirection.DESC
-                }
-                state.copy(vocabSortDirection = toggled)
-            } else {
-                val defaultDir = if (field == VocabSortField.ALPHABETICAL) {
-                    SortDirection.ASC
-                } else {
-                    SortDirection.DESC
-                }
-                state.copy(
-                    vocabSortField = field,
-                    vocabSortDirection = defaultDir
-                )
-            }
-        }
+        _uiState.update { it.copy(vocabSortField = field) }
     }
 
     fun toggleVocabSortDirection() {
@@ -897,6 +1126,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        decryptedGeminiApiKey = null
         cancelUserObservers()
         wordSpeaker.shutdown()
         super.onCleared()

@@ -192,6 +192,8 @@ private fun LlrRootApp(
             composable(Routes.HOME) {
                 HomeScreen(
                     userProfile = uiState.userProfile,
+                    geminiConfigLoaded = uiState.geminiConfigLoaded,
+                    hasGeminiApiKey = uiState.hasDecryptedGeminiKey,
                     selectedLanguage = activeLang,
                     sessions = activeLangSessions,
                     vocabulary = activeLangVocab,
@@ -199,13 +201,23 @@ private fun LlrRootApp(
                     japaneseVocabCount = uiState.japaneseVocabulary.size,
                     onSelectLanguage = viewModel::selectStudyLanguage,
                     onStartCameraCapture = {
-                        viewModel.resetDraftForNewSession(activeLang)
-                        navController.navigate(Routes.CAMERA)
+                        if (!uiState.hasDecryptedGeminiKey) {
+                            viewModel.showSnackbar("请先配置您的 Gemini API Key 后再开始拍照识别")
+                            showAccountDialog = true
+                        } else {
+                            viewModel.resetDraftForNewSession(activeLang)
+                            navController.navigate(Routes.CAMERA)
+                        }
                     },
                     onImportFromGallery = { uris ->
-                        viewModel.resetDraftForNewSession(activeLang)
-                        viewModel.addGalleryPages(uris)
-                        navController.navigate(Routes.PREVIEW)
+                        if (!uiState.hasDecryptedGeminiKey) {
+                            viewModel.showSnackbar("请先配置您的 Gemini API Key 后再导入识别")
+                            showAccountDialog = true
+                        } else {
+                            viewModel.resetDraftForNewSession(activeLang)
+                            viewModel.addGalleryPages(uris)
+                            navController.navigate(Routes.PREVIEW)
+                        }
                     },
                     onOpenSessionReading = { session ->
                         viewModel.openSessionForReading(session)
@@ -334,9 +346,14 @@ private fun LlrRootApp(
                     onSpeakWord = viewModel::speakWord,
                     onToggleAccent = viewModel::setSpeechAccent,
                     onStartNewCapture = {
-                        viewModel.resetDraftForNewSession(sessionLang)
-                        navController.navigate(Routes.CAMERA) {
-                            popUpTo(Routes.HOME) { inclusive = false }
+                        if (!uiState.hasDecryptedGeminiKey) {
+                            viewModel.showSnackbar("请先配置您的 Gemini API Key 后再拍照识别")
+                            showAccountDialog = true
+                        } else {
+                            viewModel.resetDraftForNewSession(sessionLang)
+                            navController.navigate(Routes.CAMERA) {
+                                popUpTo(Routes.HOME) { inclusive = false }
+                            }
                         }
                     },
                     onOpenVocabBook = {
@@ -352,10 +369,24 @@ private fun LlrRootApp(
         AccountDialog(
             user = uiState.currentUser,
             profile = uiState.userProfile,
+            geminiConfig = uiState.geminiConfig,
+            hasDecryptedKey = uiState.hasDecryptedGeminiKey,
+            availableModels = uiState.availableGeminiModels,
+            geminiKeyBusy = uiState.geminiKeyBusy,
+            geminiKeyError = uiState.geminiKeyError,
+            geminiKeyNotice = uiState.geminiKeyNotice,
             speechAccent = uiState.speechAccent,
+            onSaveApiKey = viewModel::saveAndVerifyGeminiApiKey,
+            onClearApiKey = viewModel::clearGeminiApiKey,
+            onSelectModel = viewModel::selectGeminiModel,
+            onResetUsageStats = viewModel::resetGeminiUsageStats,
+            onClearGeminiFeedback = viewModel::clearGeminiKeyFeedback,
             onSelectAccent = viewModel::setSpeechAccent,
             onSignOut = viewModel::signOut,
-            onDismiss = { showAccountDialog = false }
+            onDismiss = {
+                viewModel.clearGeminiKeyFeedback()
+                showAccountDialog = false
+            }
         )
     }
 }

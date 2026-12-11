@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.BookmarkAdded
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.PersonOutline
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Whatshot
@@ -64,8 +65,14 @@ import com.vibecodingjapan.llrassistant.data.model.ReadingSession
 import com.vibecodingjapan.llrassistant.data.model.StudyLanguage
 import com.vibecodingjapan.llrassistant.data.model.UserProfile
 import com.vibecodingjapan.llrassistant.data.model.VocabWord
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmber
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmberSoft
 import com.vibecodingjapan.llrassistant.ui.theme.BrandIndigo
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmber
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmberSoft
 import com.vibecodingjapan.llrassistant.ui.theme.BrandIndigoContainer
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmber
+import com.vibecodingjapan.llrassistant.ui.theme.AccentAmberSoft
 import com.vibecodingjapan.llrassistant.ui.theme.BrandIndigoDark
 import com.vibecodingjapan.llrassistant.ui.theme.InkMuted
 import com.vibecodingjapan.llrassistant.ui.theme.InkPrimary
@@ -86,6 +93,8 @@ import java.util.Locale
 @Composable
 fun HomeScreen(
     userProfile: UserProfile?,
+    geminiConfigLoaded: Boolean,
+    hasGeminiApiKey: Boolean,
     selectedLanguage: StudyLanguage,
     sessions: List<ReadingSession>,
     vocabulary: List<VocabWord>,
@@ -165,6 +174,65 @@ fun HomeScreen(
                             contentDescription = "账号与设置",
                             tint = BrandIndigo
                         )
+                    }
+                }
+            }
+        }
+
+        // Prompt user to configure their own Gemini API Key if not yet set
+        if (geminiConfigLoaded && !hasGeminiApiKey) {
+            item {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = AccentAmberSoft),
+                    border = BorderStroke(1.dp, AccentAmber.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(11.dp))
+                                .background(AccentAmber.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Key,
+                                contentDescription = null,
+                                tint = AccentAmber,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "请先配置您的 Gemini API Key",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = InkPrimary
+                            )
+                            Text(
+                                text = "密钥经加密保存在您的云端账户中，配置后即可扫描识别与查词。",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = InkSecondary
+                            )
+                        }
+                        Button(
+                            onClick = onOpenAccountDialog,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = AccentAmber)
+                        ) {
+                            Text("去配置", style = MaterialTheme.typography.labelMedium)
+                        }
                     }
                 }
             }
