@@ -12,7 +12,7 @@ class ApiKeyCipherTest {
     @Test
     fun encryptAndDecrypt_roundTripSucceedsForSameUid() {
         val uid = "uid_test_12345"
-        val original = "AIzaSyExampleSecretGeminiKey987654321"
+        val original = "mock-sample-key-for-cipher-test-987654321"
 
         val encrypted = ApiKeyCipher.encrypt(original, uid)
         assertTrue(encrypted.startsWith("v1:"))
@@ -25,7 +25,7 @@ class ApiKeyCipherTest {
     @Test
     fun encrypt_usesUniqueRandomIvEveryTime() {
         val uid = "uid_test_12345"
-        val original = "AIzaSyExampleSecretGeminiKey987654321"
+        val original = "mock-sample-key-for-cipher-test-987654321"
 
         val first = ApiKeyCipher.encrypt(original, uid)
         val second = ApiKeyCipher.encrypt(original, uid)
@@ -36,7 +36,7 @@ class ApiKeyCipherTest {
 
     @Test
     fun decrypt_failsForDifferentUidOrTamperedPayload() {
-        val encrypted = ApiKeyCipher.encrypt("AIzaSySecretKey123456", "uid_owner_A")
+        val encrypted = ApiKeyCipher.encrypt("mock-secret-key-123456", "uid_owner_A")
 
         // Wrong UID cannot decrypt
         assertNull(ApiKeyCipher.decrypt(encrypted, "uid_owner_B"))
@@ -48,7 +48,7 @@ class ApiKeyCipherTest {
 
     @Test
     fun maskApiKey_hidesMiddleCharacters() {
-        assertEquals("AIzaSy••••••5NMw", ApiKeyCipher.maskApiKey("AIzaSyDsKiHm2ZS-jbK_lWbpbCOp61kwfYm5NMw"))
+        assertEquals("mockKe••••••9XYZ", ApiKeyCipher.maskApiKey("mockKeyExamplePayloadForMaskUnitTest9XYZ"))
         assertEquals("", ApiKeyCipher.maskApiKey("   "))
     }
 }
